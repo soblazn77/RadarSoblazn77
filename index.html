@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Радар-детектор Р-217</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+        body { background: #0f1115; color: #ffffff; display: flex; flex-direction: column; justify-content: space-between; min-height: 100vh; padding: 20px; text-align: center; }
+        
+        .header { display: flex; justify-content: space-between; align-items: center; font-size: 14px; color: #8b949e; }
+        .badge { background: #1f242d; padding: 5px 10px; border-radius: 8px; border: 1px solid #30363d; }
+        
+        .speed-box { margin: 20px 0; }
+        .speed-val { font-size: 96px; font-weight: 800; line-height: 1; letter-spacing: -2px; }
+        .speed-unit { font-size: 18px; color: #8b949e; margin-top: 5px; }
+
+        .status-card { background: #161b22; border: 2px solid #30363d; border-radius: 20px; padding: 25px 15px; transition: all 0.3s ease; }
+        .status-card.warn { background: #3d1c1c; border-color: #ff4d4d; box-shadow: 0 0 25px rgba(255, 77, 77, 0.3); }
+        .status-card.in-zone { background: #3d2e14; border-color: #ffa500; }
+        .status-card.clear { background: #133322; border-color: #2ea043; }
+
+        .cam-limit { display: inline-flex; align-items: center; justify-content: center; width: 70px; height: 70px; border-radius: 50%; background: #fff; color: #000; border: 6px solid #e53935; font-size: 28px; font-weight: 900; margin-bottom: 12px; }
+        .cam-title { font-size: 20px; font-weight: 700; margin-bottom: 6px; }
+        .cam-dist { font-size: 16px; color: #c9d1d9; }
+
+        .controls { display: flex; flex-direction: column; gap: 10px; margin-top: 20px; }
+        button { background: #238636; color: #fff; border: none; padding: 16px; border-radius: 14px; font-size: 18px; font-weight: 600; cursor: pointer; }
+        button:active { opacity: 0.8; }
+        button.secondary { background: #21262d; border: 1px solid #30363d; font-size: 14px; padding: 12px; }
+        .log { font-size: 12px; color: #6e7681; margin-top: 10px; }
+    </style>
+</head>
+<body>
+
+    <div class="header">
+        <div class="badge" id="gps-acc">GPS: ожидание...</div>
+        <div class="badge" id="heading-val">Курс: —°</div>
+    </div>
+
+    <div class="speed-box">
+        <div class="speed-val" id="speed">0</div>
+        <div class="speed-unit">км/ч</div>
+    </div>
+
+    <div class="status-card" id="card">
+        <div class="cam-limit" id="limit-badge" style="display: none;">70</div>
+        <div class="cam-title" id="status-title">Нажмите «Старт»</div>
+        <div class="cam-dist" id="status-desc">Голосовые оповещения готовы</div>
+    </div>
+
+    <div class="controls">
+        <button id="start-btn" onclick="startRadar()">Старт (Включить GPS и звук)</button>
+        <button class="secondary" onclick="testVoice()">Тест голоса и сигнала отбоя</button>
+        <div class="log" id="debug-log">База: 4 тестовые точки (Р-217)</div>
+    </div>
+
+<script>
+// ==========================================
+// 1. БАЗА КАМЕР (Трасса Магарамкент - Дербент)
+// Координаты примерные для теста! Замени на точные с RadarBase.info
+// ==========================================
+const CAMERAS = [
+    {
+        id: 1,
+        name: "Выезд из Магарамкента (пост / камера)",
+        lat: 41.621500, 
+        lon: 48.351200,
+        limit: 70,
+        azimuth: 345,       // Направление движения (345° = на север в сторону Дербента)
+        bidirectional: true, // true = бьет в обе стороны (и в лоб, и в спину)
+        warnDist: 500,      // За сколько метров предупреждать
+        afterDist: 150      // Через сколько метров ПОСЛЕ камеры дать сигнал «чисто»
+    },
+    {
+        id: 2,
+        name: "Поворот на Белиджи / Азадоглы",
+        lat: 41.884500,
+        lon: 48.361200,
+        limit: 70,
+        azimuth: 340,
+        bidirectional: true,
+        warnDist: 500,
+        afterDist: 150
+    },
+    {
+        id: 3,
+        name: "Участок Арабляр (прямая)",
+        lat: 41.942100,
+        lon: 48.338500,
+        limit: 90,
+        azimuth: 335,
+        bidirectional: true,
+        warnDist: 600,
+        afterDist: 200
+    },
+    {
+        id: 4,
+        name: "Въезд в Дербент (южный)",
+        lat: 42.025800,
+        lon: 48.308200,
+        limit: 60,
+        azimuth: 330,
+        bidirectional: true,
+        warnDist: 450,
+        afterDist: 150
+    }
+];
+
+// Состояние каждой камеры: 'IDLE' (далеко), 'APPROACHING' (подъезжаем), 'PASSED_POINT' (проехали столб, идем по коридору)
+let camStates = {};
+let minDistanceReached = {};
+let audioCtx = null;
+let wakeLock = null;
+
+// ==========================================
+// 2. ЗВУК И ГОЛОС
+// ==========================================
+function speak(text) {
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = 'ru-RU';
+    utterance.rate = 1.1; // Чуть быстрее обычного для четкости
+    window.speechSynthesis.speak(utterance);
+}
+
+// Короткий приятный сигнал «Чисто» (генератор звука без mp3 файлов)
+function playClearChime() {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, audioCtx.currentTime); // Нота Ля
+    osc.frequency.exponentialRampToValueAtTime(1320, audioCtx.currentTime + 0.15); // Переход вверх
+    gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.3);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start();
+    osc.stop(audioCtx.currentTime + 0.3);
+}
+
+function testVoice() {
+    speak("Впереди камера на 70");
+    setTimeout(() => {
+        playClearChime();
+        speak("Чисто");
+    }, 2500);
+}
+
+// ==========================================
+// 3. МАТЕМАТИКА КООРДИНАТ
+// ==========================================
+// Расстояние между двумя точками в метрах (Формула Хаверсина)
+function getDistance(lat1, lon1, lat2, lon2) {
+    const R = 6371000;
+    const dLat = (lat2 - lat1) * Math.PI / 180;
+    const dLon = (lon2 - lon1) * Math.PI / 180;
+    const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
+              Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+              Math.sin(dLon/2) * Math.sin(dLon/2);
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+}
+
+// Проверка совпадения курса движения и направления камеры
+function isCourseMatch(userHeading, camAzimuth, bidirectional) {
+    if (userHeading === null || isNaN(userHeading)) return true; // Если стоим на месте, курс null
+    const diff = Math.abs(((userHeading - camAzimuth + 540) % 360) - 180);
+    if (diff <= 45) return true; // Едем прямо на камеру
+    if (bidirectional && Math.abs(diff - 180) <= 45) return true; // Едем в обратную сторону (камера в спину/лоб)
+    return false;
+}
+
+// ==========================================
+// 4. ОСНОВНОЙ ЦИКЛ GPS
+// ==========================================
+async function startRadar() {
+    document.getElementById('start-btn').style.display = 'none';
+    
+    // Активируем звук по клику пользователя (требование браузеров)
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    speak("Радар активен");
+
+    // Запрещаем экрану гаснуть
+    try {
+        if ('wakeLock' in navigator) {
+            wakeLock = await navigator.wakeLock.request('screen');
+        }
+    } catch (err) { console.log("WakeLock не поддерживается"); }
+
+    if (!navigator.geolocation) {
+        alert("GPS не поддерживается вашим браузером");
+        return;
+    }
+
+    navigator.geolocation.watchPosition(onPositionUpdate, onPositionError, {
+        enableHighAccuracy: true,
+        maximumAge: 0,
+        timeout: 5000
+    });
+}
+
+function onPositionUpdate(pos) {
+    const { latitude, longitude, speed, heading, accuracy } = pos.coords;
+    
+    // Обновляем интерфейс
+    const speedKmh = speed ? Math.round(speed * 3.6) : 0;
+    document.getElementById('speed').innerText = speedKmh;
+    document.getElementById('gps-acc').innerText = `GPS: ±${Math.round(accuracy)}м`;
+    document.getElementById('heading-val').innerText = heading !== null ? `Курс: ${Math.round(heading)}°` : `Курс: —°`;
+
+    // Фильтр РЭБ: если точность хуже 45 метров, игнорируем скачок координат
+    if (accuracy > 45) return;
+
+    let activeAlert = false;
+
+    CAMERAS.forEach(cam => {
+        const dist = Math.round(getDistance(latitude, longitude, cam.lat, cam.lon));
+        const state = camStates[cam.id] || 'IDLE';
+        const courseOk = isCourseMatch(heading, cam.azimuth, cam.bidirectional);
+
+        // 1. ВХОД В ЗОНУ ПРЕДУПРЕЖДЕНИЯ
+        if (state === 'IDLE' && dist <= cam.warnDist && courseOk) {
+            camStates[cam.id] = 'APPROACHING';
+            minDistanceReached[cam.id] = dist;
+            speak(`Камера на ${cam.limit}`);
+            updateUI('warn', cam.limit, cam.name, `До камеры: ${dist} м`);
+            activeAlert = true;
+        }
+        // 2. ПОДЪЕЗД К КАМЕРЕ
+        else if (state === 'APPROACHING') {
+            activeAlert = true;
+            if (dist < minDistanceReached[cam.id]) {
+                minDistanceReached[cam.id] = dist; // Все еще приближаемся
+                updateUI('warn', cam.limit, cam.name, `До камеры: ${dist} м`);
+            } else if (dist > minDistanceReached[cam.id] + 15 && minDistanceReached[cam.id] < 60) {
+                // Дистанция начала расти после сближения — мы проехали столб!
+                camStates[cam.id] = 'PASSED_POINT';
+                updateUI('in-zone', cam.limit, "Зона фиксации в спину", `До отбоя: ${cam.afterDist - dist} м`);
+            }
+        }
+        // 3. ПРОЕЗД КОРИДОРА ПОСЛЕ КАМЕРЫ (Ожидание отбоя)
+        else if (state === 'PASSED_POINT') {
+            activeAlert = true;
+            const remaining = cam.afterDist - dist;
+            if (remaining > 0) {
+                updateUI('in-zone', cam.limit, "Зона фиксации в спину", `Еще ${remaining} м...`);
+            } else {
+                // ВЫШЛИ ИЗ ЗОНЫ КАМЕРЫ -> ГАЗ В ПОЛ!
+                camStates[cam.id] = 'COOLDOWN';
+                playClearChime();
+                speak("Чисто");
+                updateUI('clear', null, "Камера пройдена!", "Можно ускоряться");
+                
+                // Сбрасываем статус через 15 секунд, если поедешь обратно
+                setTimeout(() => { camStates[cam.id] = 'IDLE'; }, 15000);
+            }
+        }
+    });
+
+    if (!activeAlert && document.getElementById('card').className !== 'status-card clear') {
+        updateUI('idle', null, "Камер рядом нет", "Трасса чистая");
+    }
+}
+
+function updateUI(mode, limit, title, desc) {
+    const card = document.getElementById('card');
+    const badge = document.getElementById('limit-badge');
+    card.className = 'status-card ' + (mode === 'idle' ? '' : mode);
+    
+    if (limit) {
+        badge.style.display = 'inline-flex';
+        badge.innerText = limit;
+    } else {
+        badge.style.display = 'none';
+    }
+    document.getElementById('status-title').innerText = title;
+    document.getElementById('status-desc').innerText = desc;
+}
+
+function onPositionError(err) {
+    document.getElementById('gps-acc').innerText = "Ошибка GPS (включите геолокацию)";
+}
+</script>
+</body>
+</html>
